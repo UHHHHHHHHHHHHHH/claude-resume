@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+
+# claude-resume: jump back into the Claude session for a ticket/branch.
+#
+#   claude-resume <key>        key = bookmark key (myapp/1234), a branch
+#                              name, or any substring of either
+#   -n            skip the recap nudge, just reopen the chat
+#   --here        resume in the current directory, do not cd or checkout
+#
+#   claude-resume bookmark <key> [cwd] [branch]
+#                 record (key, session, cwd, branch) so a later resume lands
+#                 here. Run from inside the live chat: session is auto-detected,
+#                 cwd defaults to $PWD and branch to what's checked out there.
+#
+# Resolution order: bookmark file first, then a scan of Claude session
+# history (~/.claude/projects/*/*.jsonl records gitBranch + cwd per line).
+# Newest match wins.
+
+BOOKMARKS="$HOME/.config/claude-resume/bookmarks"
+PROJECTS_DIR="$HOME/.claude/projects"
+
+usage() {
+  sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
+  exit 1
+}
+
+# newest session transcript, skipping subagent (agent-*) transcripts.
+# Run from inside the live chat, that session's .jsonl was just appended to
+# (the tool call invoking us), so it sorts newest.
+newest_session() {
+  local f
+  while IFS= read -r f; do
+    case "$(basename "$f")" in agent-*) continue ;; esac
+    basename "$f" .jsonl
+    return 0
+  done < <(ls -t "$PROJECTS_DIR"/*/*.jsonl 2>/dev/null)
+  return 1
+}
+
+# --- subcommand: bookmark ---
+
+if [ "$1" = "bookmark" ]; then
+  shift
+  bkey="$1"
+  [ -z "$bkey" ] && { echo "usage: claude-resume bookmark <key> [cwd] [branch]" >&2; exit 1; }
+  bcwd="${2:-$PWD}"
+  bbranch="$3"
+  [ -z "$bbranch" ] && bbranch=$(git -C "$bcwd" branch --show-current 2>/dev/null)
+
+  bsession=$(newest_session) || {
+    echo "could not find a session transcript to bookmark" >&2
+    exit 1
+  }
+
+  mkdir -p "$(dirname "$BOOKMARKS")"
+  printf '%s\t%s\t%s\t%s\n' "$bkey" "$bsession" "$bcwd" "$bbranch" >> "$BOOKMARKS"
+  echo "bookmarked:"
+  echo "  key:     $bkey"
+  echo "  session: $bsession"
+  echo "  dir:     $bcwd"
+  echo "  branch:  $bbranch"
+  exit 0
+fi
+
+nudge=1
+here=0
+key=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n) nudge=0 ;;
+    --here) here=1 ;;
+    -h|--help) usage ;;
+    -*) echo "unknown flag: $1" >&2; usage ;;
+    *) key="$1" ;;
+  esac
+  shift
+done
+
+[ -z "$key" ] && usage
+
+session_id=""
+target_cwd=""
+branch=""
+
+# --- 1. bookmark lookup (TSV: key, session, cwd, branch; last match wins) ---
+
+if [ -f "$BOOKMARKS" ]; then
+  line=$(awk -F'\t' -v k="$key" '$1 == k' "$BOOKMARKS" | tail -1)
+  if [ -z "$line" ]; then
+    line=$(awk -F'\t' -v k="$key" 'index($1, k) > 0' "$BOOKMARKS" | tail -1)
+  fi
+  if [ -n "$line" ]; then
+    session_id=$(printf '%s' "$line" | cut -f2)
+    target_cwd=$(printf '%s' "$line" | cut -f3)
+    branch=$(printf '%s' "$line" | cut -f4)
+  fi
+fi
+
+# --- 2. fallback: scan session history for a branch matching the key ---
+
+if [ -z "$session_id" ]; then
+  echo "no bookmark for '$key', scanning session history..." >&2
+  # newest-modified session first; skip subagent transcripts
+  match_file=""
+  while IFS= read -r f; do
+    case "$(basename "$f")" in agent-*) continue ;; esac
+    if grep -q '"gitBranch":"[^"]*'"$key" "$f" 2>/dev/null; then
+      match_file="$f"
+      break
+    fi
+  done < <(ls -t "$PROJECTS_DIR"/*/*.jsonl 2>/dev/null)
+
+  if [ -z "$match_file" ]; then
+    echo "no session found with a branch matching '$key'" >&2
+    exit 1
+  fi
+
+  session_id=$(basename "$match_file" .jsonl)
+  branch=$(grep -o '"gitBranch":"[^"]*'"$key"'[^"]*"' "$match_file" \
+           | tail -1 | sed 's/"gitBranch":"//; s/"$//')
+  target_cwd=$(grep -o '"cwd":"[^"]*"' "$match_file" \
+               | tail -1 | sed 's/"cwd":"//; s/"$//')
+fi
+
+echo "session:  $session_id"
+echo "branch:   $branch"
+echo "dir:      $target_cwd"
+
+# --- 3. decide where to land ---
+
+land_dir="$target_cwd"
+
+if [ "$here" -eq 1 ]; then
+  land_dir="$PWD"
+elif [ ! -d "$target_cwd" ]; then
+  echo "stored dir $target_cwd no longer exists, staying here" >&2
+  land_dir="$PWD"
+else
+  # where is the branch checked out, if anywhere?
+  checked_out=$(git -C "$target_cwd" worktree list --porcelain 2>/dev/null \
+    | awk -v b="refs/heads/$branch" '
+        /^worktree / { wt = substr($0, 10) }
+        /^branch /   { if (substr($0, 8) == b) print wt }')
+
+  if [ -n "$checked_out" ] && [ "$checked_out" != "$target_cwd" ]; then
+    # branch lives in another worktree; git will refuse a second checkout
+    echo ""
+    echo "branch '$branch' is already checked out at: $checked_out"
+    printf '[c] cd there  [s] resume here, leave trees alone  [q] quit  (c): '
+    read -r answer
+    case "$answer" in
+      s|S) land_dir="$PWD" ;;
+      q|Q) exit 0 ;;
+      *)   land_dir="$checked_out" ;;
+    esac
+  elif git -C "$PWD" rev-parse --git-common-dir >/dev/null 2>&1 &&
+       [ "$(git -C "$PWD" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" = \
+         "$(git -C "$target_cwd" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ]; then
+    # already inside a checkout of the same repo: stay, checkout here
+    land_dir="$PWD"
+  fi
+fi
+
+cd "$land_dir" || exit 1
+
+# --- 4. get on the branch ---
+
+if [ "$here" -eq 0 ] && [ -n "$branch" ] &&
+   git rev-parse --git-dir >/dev/null 2>&1; then
+  current=$(git branch --show-current)
+  if [ "$current" != "$branch" ]; then
+    if [ -n "$(git status --porcelain)" ]; then
+      echo ""
+      echo "working tree at $land_dir is dirty:"
+      git status --short | head -10
+      printf 'checkout %s anyway? [y/N]: ' "$branch"
+      read -r answer
+      case "$answer" in y|Y) ;; *) echo "staying on $current"; branch="$current" ;; esac
+    fi
+    if [ "$branch" != "$current" ]; then
+      git checkout "$branch" || {
+        echo "checkout failed, resuming on '$current' anyway" >&2
+      }
+    fi
+  fi
+fi
+
+# --- 5. reopen the chat ---
+
+echo ""
+if [ "$nudge" -eq 1 ]; then
+  exec claude -r "$session_id" "We're resuming work on this ticket. First confirm the current git branch is '$branch', then give me a short recap: what the ticket is about, what's done, and what's next. Don't write or change any code until I confirm."
+else
+  exec claude -r "$session_id"
+fi

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+
+# claude-ticket <gitlab-url>
+#
+# Start work on a ticket: opens a Claude session with /start-ticket invoked.
+# Run from the repo/checkout where the work should live.
+
+if [ -z "$1" ]; then
+  echo "usage: claude-ticket <gitlab-url>" >&2
+  exit 1
+fi
+
+exec claude "/start-ticket $1"
